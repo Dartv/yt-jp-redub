@@ -64,7 +64,7 @@ DEFAULTS: dict = {
         "group_max_sec": 12.0,
         "min_ref_sec": 3.0,
         "use_bf16": True,
-        "emo_alpha": 1.0,
+        "emo_alpha": 0.7,
         "num_beams": 1,
     },
     "stream": {"lookahead_chunks": 3, "hold_sec": 20, "video_segment_sec": 6},

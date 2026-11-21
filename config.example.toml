@@ -68,7 +68,7 @@ group_gap_sec = 0.4
 group_max_sec = 12
 min_ref_sec = 3.0         # shorter reference audio is padded with neighbouring audio
 use_bf16 = true
-emo_alpha = 1.0
+emo_alpha = 0.7           # IndexTTS emotion strength; 1.0 brings artifacts and odd noises
 num_beams = 1             # IndexTTS search width: 1 is ~20% faster than 3 with the same intelligibility
 
 [stream]

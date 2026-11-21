@@ -8,7 +8,9 @@ import { toggleMute } from "./volume.js";
 
 // Keyboard shortcuts (desktop), after asbplayer's and YouTube's.
 function onKey(e) {
-  if (e.target.tagName === "INPUT" || e.ctrlKey || e.metaKey || e.altKey) return;
+  // A focused volume slider (range input) must not swallow the arrows: remotes and d-pads
+  // leave focus wherever it last was.
+  if (e.target.matches("input:not([type=range])") || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === " " || e.key === "k") {
     e.preventDefault();
     togglePlay();
@@ -32,4 +34,19 @@ function onKey(e) {
 
 export function setupKeyboard() {
   document.addEventListener("keydown", onKey);
+  // Media Session: the OS sends previous/next from headsets, remotes, lock screens and
+  // controllers that map to media keys; here they step through subtitles.
+  const ms = navigator.mediaSession;
+  if (!ms) return;
+  const actions = {
+    previoustrack: () => seekLine(-1),
+    nexttrack: () => seekLine(1),
+    seekbackward: () => seekLine(-1),
+    seekforward: () => seekLine(1),
+  };
+  for (const [action, fn] of Object.entries(actions)) {
+    try {
+      ms.setActionHandler(action, fn);
+    } catch {} // the browser doesn't know this action
+  }
 }
