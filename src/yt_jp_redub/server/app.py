@@ -98,6 +98,12 @@ def build_app(cfg: Config, worker: Worker, asb=None) -> web.Application:
         return web.FileResponse(WEB / "player.html", headers=NO_STORE)
 
     async def add(req):
+        # the bookmarklet sends the browser here from another site; a page loading this address unseen,
+        # as an image or a frame, would queue videos behind the viewer's back
+        # shortcut: browsers send Sec-Fetch-Dest only to localhost/127.0.0.1 over plain http, so the LAN
+        # address isn't covered; upgrade to a confirm page with a POST if that matters
+        if req.headers.get("Sec-Fetch-Dest", "document") != "document":
+            raise web.HTTPForbidden(text="Open this link in a browser tab")
         url = req.query.get("url", "")
         try:
             vid, _ = worker.submit(url)

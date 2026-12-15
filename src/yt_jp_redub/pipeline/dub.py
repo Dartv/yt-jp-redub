@@ -17,7 +17,7 @@ import soundfile as sf
 
 from ..models import Chunk, Line, LinesDoc, VideoPaths
 from . import ff
-from .pace import PaceModel
+from .pace import PAUSE_SEC
 from .segment import continues
 from .speakable import speakable
 
@@ -54,6 +54,12 @@ class Utterance:
 
 Embeddings = dict[int, np.ndarray]  # line id -> unit speaker embedding (near-silent lines have none)
 MERGE_MIN_SEC = 0.8  # a line must be this long to tell its speaker reliably enough to merge it
+# below this, two voices are different people. One speaker's own lines often score far under speaker_sim
+# (measured on real stems: 73% of a lone narrator's neighbouring lines, half of all 1 s clips), while
+# different speakers' long lines score under 0.2; anything in between is unknown
+OTHER_SIM = 0.2
+PEAK = 0.9  # the loudest a take may be, so one loud line doesn't turn its whole chunk down
+TRIM_SEC = 0.15  # the silence trimmed off a take, on average (measured: 0.14 s)
 
 
 def line_embeddings(lines: list[Line], vocals16k: np.ndarray, offset: float) -> Embeddings:
@@ -79,9 +85,15 @@ def _same_speaker(embs: Embeddings, a: int, b: int, sim: float) -> bool:
     return a in embs and b in embs and float(embs[a] @ embs[b]) >= sim
 
 
-def _other_speaker(embs: Embeddings, a: int, b: int, sim: float) -> bool:
-    """Clearly different voices (unknown when either line has no embedding)."""
-    return a in embs and b in embs and not _same_speaker(embs, a, b, sim)
+def _other_speaker(embs: Embeddings, a: Line, b: Line) -> bool:
+    """Clearly different voices: both lines long enough to tell, and nothing alike. Unknown otherwise,
+    and then the takes are kept apart: one voice talking over itself sounds broken."""
+    return (
+        a.id in embs
+        and b.id in embs
+        and min(a.end - a.start, b.end - b.start) >= MERGE_MIN_SEC
+        and float(embs[a.id] @ embs[b.id]) < OTHER_SIM
+    )
 
 
 def group_utterances(lines: list[Line], embs: Embeddings, cfg) -> list[Utterance]:
@@ -96,7 +108,7 @@ def group_utterances(lines: list[Line], embs: Embeddings, cfg) -> list[Utterance
         prev, a, b = out[-1], out[-1].lines[-1], u.lines[0]
         gap = u.start - prev.end
         # ASR often drops the full stop after an exclamation: a "continuation" in another voice isn't one
-        other = _other_speaker(embs, a.id, b.id, cfg.speaker_sim)
+        other = _other_speaker(embs, a, b)
         sentence = continues(a) and gap <= SENTENCE_GAP and not other
         same = (
             gap <= cfg.group_gap_sec
@@ -207,7 +219,7 @@ def _separate(paths: VideoPaths, chunk: Chunk, separator, sr: int, n: int) -> tu
     return ff.fit_len(vocals, n), ff.fit_len(background, n)
 
 
-def dub_chunk(paths: VideoPaths, doc: LinesDoc, chunk: Chunk, separator, tts, cfg, pace: PaceModel) -> Path:
+def dub_chunk(paths: VideoPaths, doc: LinesDoc, chunk: Chunk, separator, tts, cfg) -> Path:
     """Writes chunks/<n>/dub.wav covering exactly [chunk.start, chunk.end] at 44.1 kHz stereo."""
     cdir = paths.chunk_dir(chunk.id)
     cdir.mkdir(parents=True, exist_ok=True)
@@ -232,16 +244,16 @@ def dub_chunk(paths: VideoPaths, doc: LinesDoc, chunk: Chunk, separator, tts, cf
         rel = u.start - chunk.start
         next_start = utts[k + 1].start - chunk.start if k + 1 < len(utts) else chunk.duration
         speech_end = _speech_end(env_db, ENV_HOP, rel, u.end - chunk.start, next_start - GAP)
-        target = max(0.3, min(speech_end, next_start - GAP) - rel)  # the time the original took
-        wav, tsr = _fit(
-            tts, u, refs[u.id], cdir / "tts" / f"{u.id:05d}-{len(u.lines)}.wav", target, pace, cfg.tts
-        )
+        speech = max(0.3, min(speech_end, next_start - GAP) - rel)  # the time the original took
+        room = max(speech, min(speech_end + PAUSE_SEC, next_start - GAP) - rel)  # and the pause after it
+        take = cdir / "tts" / f"{u.id:05d}-{len(u.lines)}.wav"
+        wav, tsr = _fit(tts, u, refs[u.id], take, speech, room)
         takes.append(
             _match_loudness(
                 ff.resample(wav, tsr, sr), vocals[int(rel * sr) : int((u.end - chunk.start) * sr)]
             )
         )
-    voice = _lay_out(utts, takes, sr, n, chunk, embs, cfg.tts, cdir)
+    voice = _lay_out(utts, takes, sr, n, chunk, embs, cdir)
 
     mix = background + np.repeat(voice, 2, axis=1)
     peak = float(np.abs(mix).max())
@@ -259,7 +271,6 @@ def _lay_out(
     n: int,
     chunk: Chunk,
     embs: Embeddings,
-    cfg,
     tmp_dir,
 ) -> np.ndarray:
     """The chunk's voice track: each take at its line's original onset. In fast dialogue the takes
@@ -268,8 +279,7 @@ def _lay_out(
     and a take that would run into the next line is sped up to make the time."""
 
     def other_speaker(k: int) -> bool:  # takes k-1 and k are clearly different voices
-        a, b = utts[k - 1].lines[-1].id, utts[k].lines[0].id
-        return _other_speaker(embs, a, b, cfg.speaker_sim)
+        return _other_speaker(embs, utts[k - 1].lines[-1], utts[k].lines[0])
 
     voice = np.zeros((n, 1), dtype=np.float32)
     cursor = 0.0
@@ -332,31 +342,26 @@ def _write_references(
     return out
 
 
-def _fit(
-    tts, u: Utterance, ref: Path, out: Path, target: float, pace: PaceModel, cfg
-) -> tuple[np.ndarray, int]:
-    """Synthesizes the utterance paced to last about `target` seconds (within the speed limits).
-    A badly missed prediction gets one corrective take: too short sounds like stopping early,
-    too long pushes later lines back."""
-    lo, hi = 1.0 / cfg.max_speedup, cfg.max_slowdown
-    factor = float(np.clip(target / pace.predict(u.text), lo, hi))
-    wav, tsr, factor = _synth(tts, u, ref, out, factor)
-    natural = (len(wav) / tsr) / factor
-    pace.update(u.text, natural)
-    better = float(np.clip(target / natural, lo, hi))
-    if abs(len(wav) / tsr - target) > max(0.4, 0.2 * target) and abs(better - factor) > 0.05:
-        wav, tsr, factor = _synth(tts, u, ref, out, better, force=True)
-    log.debug(
-        "utt %d lines=%d target=%.2f factor=%.2f got=%.2f", u.id, len(u.lines), target, factor, len(wav) / tsr
-    )
-    return wav, tsr
+def _fit(tts, u: Utterance, ref: Path, out: Path, speech: float, room: float) -> tuple[np.ndarray, int]:
+    """The utterance voiced (or its take from an earlier run) to last between `speech` seconds, the
+    original's, and `room`, with the pause after it: at its natural pace when that lands in between,
+    else sped up or slowed just enough, within the speed limits. The TTS sets the pace itself, once it
+    knows how long the take would run. Returns trimmed mono audio and its rate."""
+    if not out.exists():
+        # as long as the speech once its silence is trimmed off, but never past the room: some takes
+        # have no silence to lose, and one that runs into the next line has to be squeezed again
+        factor = tts.synth(u.text, ref, out, speech + TRIM_SEC, room)
+        log.debug("utt %d: %d lines, %.2f-%.2f s, pace %.2f", u.id, len(u.lines), speech, room, factor)
+    wav, tsr = sf.read(str(out), dtype="float32", always_2d=True)
+    return _trim_silence(wav.mean(axis=1, keepdims=True), tsr), tsr
 
 
 def _match_loudness(wav: np.ndarray, original: np.ndarray) -> np.ndarray:
     """Follows the original speech (shouting stays loud), within ±10 dB of -20 dBFS."""
     orig_db = ff.rms_db(original)
     target_db = float(np.clip(orig_db, -30, -10)) if orig_db > -50 else -20.0
-    return wav * (10 ** ((target_db - ff.rms_db(wav)) / 20))
+    wav = wav * (10 ** ((target_db - ff.rms_db(wav)) / 20))
+    return wav * min(1.0, PEAK / (float(np.abs(wav).max()) if wav.size else PEAK))
 
 
 def _place(
@@ -389,15 +394,3 @@ def _place(
         seg = _fade(seg, sr, fade_in=0, fade_out=0.08)
     voice[a:b] += seg
     return b / sr
-
-
-def _synth(tts, u: Utterance, ref: Path, out: Path, factor: float, force: bool = False):
-    """Synthesizes (or reuses) an utterance; returns trimmed mono audio, its rate and the factor used."""
-    meta = out.with_suffix(".factor")
-    if force or not out.exists():
-        tts.synth(u.text, ref, out, factor)
-        meta.write_text(f"{factor:.4f}")
-    elif meta.exists():
-        factor = float(meta.read_text())
-    wav, tsr = sf.read(str(out), dtype="float32", always_2d=True)
-    return _trim_silence(wav.mean(axis=1, keepdims=True), tsr), tsr, factor

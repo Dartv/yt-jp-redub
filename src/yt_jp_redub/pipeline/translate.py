@@ -23,7 +23,7 @@ import aiohttp
 
 from ..config import local_url
 from ..models import Line
-from .pace import char_range, spoken_len
+from .pace import PAUSE_SEC, char_range, spoken_len
 from .segment import continues, sentences
 
 log = logging.getLogger(__name__)
@@ -124,7 +124,7 @@ def _line_texts(reply: dict) -> dict[int, str]:
             v = v.get("ja") or next((x for x in v.values() if isinstance(x, str)), "")
         return "" if v is None else str(v).strip()
 
-    texts = {int(k): text(v) for k, v in reply.items() if str(k).strip().isdigit()}
+    texts = {int(k): text(v) for k, v in reply.items() if str(k).strip().isdecimal()}
     return {k: v for k, v in texts.items() if v}
 
 
@@ -133,8 +133,8 @@ def char_budgets(lines: list[Line]) -> dict[int, tuple[int, int]]:
     following pause."""
     out = {}
     for i, l in enumerate(lines):
-        nxt = lines[i + 1].start if i + 1 < len(lines) else l.end + 0.5
-        out[l.id] = char_range(max(0.2, min(nxt, l.end + 0.5) - l.start))
+        nxt = lines[i + 1].start if i + 1 < len(lines) else l.end + PAUSE_SEC
+        out[l.id] = char_range(max(0.2, min(nxt, l.end + PAUSE_SEC) - l.start))
     return out
 
 

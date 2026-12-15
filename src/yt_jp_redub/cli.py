@@ -150,7 +150,11 @@ async def _process(cfg, url: str, out: Path | None) -> int:
 
     db = DB(cfg.db_path)
     worker = Worker(cfg, db)
-    vid, _ = worker.submit(url)
+    try:
+        vid, _ = worker.submit(url)
+    except ValueError as e:
+        print(f"Error: {e}: {url}", file=sys.stderr)
+        return 1
     timings: dict[str, float] = {}
     state = {"stage": None, "t": time.time()}
 

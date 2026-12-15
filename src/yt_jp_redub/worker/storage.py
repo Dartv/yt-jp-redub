@@ -32,7 +32,8 @@ def enforce_cap(
     deleted = []
     candidates = sorted(
         (j for j in jobs if j["stage"] in ("done", "error")),
-        key=lambda j: j["last_watched_at"] or j["updated_at"] or 0,
+        # never watched: by when it was added (updated_at is no use: saving the sizes above sets it)
+        key=lambda j: j["last_watched_at"] or j["created_at"] or 0,
     )
     for j in candidates:
         if total <= cap:

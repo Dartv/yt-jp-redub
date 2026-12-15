@@ -133,6 +133,7 @@ def test_empty_translations_count_as_missing():
 
     # an empty or null answer would otherwise be saved as translated-but-blank and asked for forever
     assert _line_texts({"1": "はい", "2": "", "3": None, "4": {"ja": "ええ"}}) == {1: "はい", 4: "ええ"}
+    assert _line_texts({"²": "はい", "１２": "ええ"}) == {12: "ええ"}  # "²" is a digit int() can't read
 
 
 def test_speakable_reads_huge_numbers_digit_by_digit():
@@ -483,6 +484,47 @@ def test_reasoning_effort_falls_back_when_rejected():
     assert bodies[1]["reasoning"] == {"effort": "low"}
 
 
+def test_storage_cap_deletes_the_oldest_unwatched_video_first(tmp_path):
+    from yt_jp_redub.db import DB
+    from yt_jp_redub.worker.storage import enforce_cap
+
+    db, videos = DB(tmp_path / "db.sqlite"), tmp_path / "videos"
+    for vid, created in (("old", 100.0), ("new", 200.0)):
+        db.add_job(vid, "u")
+        db.update_job(vid, stage="done", created_at=created)
+        (videos / vid).mkdir(parents=True)
+        (videos / vid / "source.mp4").write_bytes(b"x" * 1000)
+    deleted = []
+    assert enforce_cap(db, videos, 1, deleted.append) == []  # under the cap: only the sizes are saved
+    enforce_cap(db, videos, 1500 / 1024**3, deleted.append)
+    assert deleted == ["old"]
+
+
+def test_add_link_is_not_followed_from_another_sites_image_or_frame(tmp_path):
+    import asyncio
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from yt_jp_redub.config import DEFAULTS, Config, _merge, _ns
+    from yt_jp_redub.db import DB
+    from yt_jp_redub.server.app import build_app
+    from yt_jp_redub.worker import Worker
+
+    cfg = Config(**{k: _ns(v) for k, v in _merge(DEFAULTS, {"storage": {"data_dir": str(tmp_path)}}).items()})
+
+    async def statuses():
+        w = Worker(cfg, DB(cfg.db_path))
+        async with TestClient(TestServer(build_app(cfg, w))) as c:
+            url = "/add?url=https://youtu.be/dQw4w9WgXcQ"
+            hidden = await c.get(url, headers={"Sec-Fetch-Dest": "image"}, allow_redirects=False)
+            queued = w.db.get_job("dQw4w9WgXcQ")
+            opened = await c.get(url, headers={"Sec-Fetch-Dest": "document"}, allow_redirects=False)
+            plain = await c.get(url, allow_redirects=False)  # no header: any browser on the LAN address
+            return hidden.status, queued, opened.status, plain.status
+
+    assert asyncio.run(statuses()) == (403, None, 302, 302)
+
+
 def test_db_adds_resume_column_to_old_databases(tmp_path):
     import sqlite3
 
@@ -616,3 +658,76 @@ def test_settings_dialog_writes_config_and_env_in_place(tmp_path):
     assert cfg.server.port == 8790 and cfg.llm.model == "my model" and cfg.llm.api_key == "old"
     assert current_settings(cfg)["llm_api_key"] is True and current_settings(cfg)["low_vram"] == "false"
     assert save_settings(cfg, {"port": 8790}) == []  # unchanged values aren't written
+
+
+def test_take_keeps_its_natural_pace_when_the_pause_after_it_has_room(tmp_path):
+    from types import SimpleNamespace
+
+    from yt_jp_redub.pipeline.dub import TRIM_SEC, Utterance, _fit
+    from yt_jp_redub.pipeline.tts import MockTTS
+
+    tts = MockTTS(SimpleNamespace(max_speedup=1.25, max_slowdown=1.2))
+    u = Utterance([Line(0, 0.0, 1.0, "x", "あいうえおかきくけこ")])  # the mock voice takes 1.4 s
+
+    def length(name, speech, room):
+        wav, sr = _fit(tts, u, tmp_path / "ref.wav", tmp_path / f"{name}.wav", speech, room)
+        return len(wav) / sr
+
+    near = {"abs": 0.12}  # the trim keeps a little around the speech
+    assert length("fits", 1.0, 1.5) == pytest.approx(1.4, **near)  # between the speech and the next line
+    assert length("tight", 1.0, 1.1) == pytest.approx(1.1, **near)  # only as fast as needed
+    assert length("short", 1.5, 2.0) == pytest.approx(1.5 + TRIM_SEC, **near)  # slowed to fill the speech
+    assert length("floor", 0.5, 0.6) == pytest.approx(1.4 / 1.25, **near)
+    assert length("floor", 9.0, 9.0) == pytest.approx(1.4 / 1.25, **near)  # a take already made is kept
+
+
+def test_only_long_and_very_unlike_lines_count_as_another_speaker():
+    import numpy as np
+
+    from yt_jp_redub.pipeline.dub import _other_speaker
+
+    def unit(*v):
+        return np.array(v) / np.linalg.norm(v)
+
+    long1, long2, short = Line(0, 0.0, 2.0, "a"), Line(1, 2.0, 4.0, "b"), Line(2, 4.0, 4.5, "c")
+    embs = {0: unit(1, 0), 1: unit(0, 1), 2: unit(0, 1)}
+    assert _other_speaker(embs, long1, long2)
+    assert not _other_speaker(embs, long1, short)  # too short to tell: one speaker's short lines differ too
+    assert not _other_speaker({0: unit(1, 0), 1: unit(0.4, 0.9)}, long1, long2)  # 0.4: could be either
+    assert not _other_speaker({0: unit(1, 0)}, long1, long2)
+
+
+def test_a_loud_take_is_capped_alone_instead_of_turning_the_whole_chunk_down():
+    import numpy as np
+
+    from yt_jp_redub.pipeline.dub import _match_loudness
+
+    t = np.arange(22050) / 22050
+    spiky = (np.sin(2 * np.pi * 200 * t) * (t < 0.02))[:, None].astype(np.float32)  # short and peaky
+    loud = np.full((22050, 2), 0.3, dtype=np.float32)  # -10 dBFS original
+    assert float(np.abs(_match_loudness(spiky, loud)).max()) == pytest.approx(0.9)
+    even = (0.5 * np.sin(2 * np.pi * 200 * t))[:, None].astype(np.float32)
+    quiet = np.full((22050, 2), 0.1, dtype=np.float32)
+    assert float(np.sqrt(np.mean(_match_loudness(even, quiet) ** 2))) == pytest.approx(0.1, rel=0.01)
+
+
+def test_tts_worker_paces_a_take_once_its_length_is_known():
+    from yt_jp_redub.tts_worker import indextts_server as w
+
+    def sec(naturals, window, limits, parts=(1.0,)):
+        """How long the take comes out, given each segment's natural length."""
+        w.shares[:] = parts
+        pace = w.Pace(*window, *limits)
+        # IndexTTS's own expression: a segment's frames times duration_factor
+        return sum(int(n / w.SEC_PER_FRAME * pace) * w.SEC_PER_FRAME for n in naturals)
+
+    near = {"abs": 0.03}
+    assert sec([2.0], (1.5, 2.5), (0.8, 1.2)) == pytest.approx(2.0, **near)  # fits: its natural pace
+    assert sec([3.0], (1.5, 2.5), (0.8, 1.2)) == pytest.approx(2.5, **near)  # only as fast as needed
+    assert sec([4.0], (1.5, 2.5), (0.8, 1.2)) == pytest.approx(3.2, **near)  # no faster than allowed
+    assert sec([1.0], (1.5, 2.5), (0.8, 1.2)) == pytest.approx(1.2, **near)
+    assert sec([1.0], (2.0, 1.5), (0.5, 2.0)) == pytest.approx(1.5, **near)  # max_sec wins
+    # a long text in two segments with 0.2 s between: the second makes up for the first, which is
+    # much longer than its quarter of the text and can't be sped up enough
+    assert sec([4.0, 5.0], (10.0, 10.0), (0.8, 2.0), (0.25, 0.75)) == pytest.approx(9.8, **near)
+    assert float(w.Pace(1, 2, 0.8, 1.2)) == 1.0  # anywhere else IndexTTS may use it

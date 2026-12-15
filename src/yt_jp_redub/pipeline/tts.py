@@ -25,15 +25,20 @@ def _venv_python(project: Path) -> Path:
     return win if win.exists() else project / ".venv" / "bin" / "python"
 
 
+def _limits(cfg) -> tuple[float, float]:
+    """The shortest and longest a take may be made, as factors of its natural length."""
+    return 1.0 / cfg.max_speedup, cfg.max_slowdown
+
+
 class IndexTTSClient:
-    def __init__(self, indextts_dir: Path, lang: str, use_bf16: bool, emo_alpha: float, num_beams: int):
-        self.lang, self.emo_alpha, self.num_beams = lang, emo_alpha, num_beams
+    def __init__(self, indextts_dir: Path, cfg):
+        self.cfg = cfg  # the [tts] settings, read at every take: the settings dialog changes the speeds
         py = _venv_python(indextts_dir)
         if not py.exists():
             raise RuntimeError(f"IndexTTS environment not found at {indextts_dir} (run setup).")
         if not (indextts_dir / "checkpoints" / "gpt.pth").exists():
             raise RuntimeError(f"IndexTTS-2.5 weights missing in {indextts_dir / 'checkpoints'} (run setup).")
-        cmd = [str(py), str(WORKER), "--model-dir", "checkpoints"] + (["--bf16"] if use_bf16 else [])
+        cmd = [str(py), str(WORKER), "--model-dir", "checkpoints"] + (["--bf16"] if cfg.use_bf16 else [])
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
         env.pop("VIRTUAL_ENV", None)
         # the worker's own output; kept open for the process's lifetime, closed in close()
@@ -71,17 +76,25 @@ class IndexTTSClient:
             )
         return json.loads(line)
 
-    def synth(self, text: str, ref: Path, out: Path, duration_factor: float) -> None:
+    def synth(self, text: str, ref: Path, out: Path, min_sec: float, max_sec: float) -> float:
+        """Voices text into out, lasting min_sec to max_sec (max_sec wins if they cross): at its natural
+        pace when that lands in between, else sped up or slowed just enough, within the speed limits.
+        The worker picks the pace once it knows the take's natural length; returns it as a factor of
+        that length."""
+        lo, hi = _limits(self.cfg)
         req = {
             "id": next(self._ids),
             "text": text,
             "ref": str(ref.resolve()),
             "out": str(out.resolve()),
-            "lang": self.lang,
-            "duration_factor": round(float(duration_factor), 3),
+            "lang": self.cfg.lang,
+            "min_sec": round(min_sec, 3),
+            "max_sec": round(max_sec, 3),
+            "min_factor": round(lo, 3),
+            "max_factor": round(hi, 3),
             "max_mel_tokens": int(MEL_TOKENS_PER_SEC * max_speech_sec(text)),
-            "emo_alpha": self.emo_alpha,
-            "num_beams": self.num_beams,
+            "emo_alpha": self.cfg.emo_alpha,
+            "num_beams": self.cfg.num_beams,
         }
         with self._lock:
             self.proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
@@ -89,6 +102,7 @@ class IndexTTSClient:
             rep = self._read()
         if not rep.get("ok"):
             raise RuntimeError(f"IndexTTS: {rep.get('error')}")
+        return rep["factor"]
 
     def close(self) -> None:
         try:
@@ -105,17 +119,23 @@ class IndexTTSClient:
 class MockTTS:
     """Speech-like placeholder audio (~0.14 s per character), for testing without a GPU."""
 
-    def synth(self, text: str, ref: Path, out: Path, duration_factor: float) -> None:
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def synth(self, text: str, ref: Path, out: Path, min_sec: float, max_sec: float) -> float:
         from .ff import write_wav
 
         time.sleep(float(os.environ.get("YTJP_MOCK_TTS_DELAY", "0")))  # simulate a slow GPU in tests
         sr = 22050
-        dur = max(0.3, 0.14 * len(text) * duration_factor)
+        natural = max(0.3, 0.14 * len(text))
+        factor = float(np.clip(min(max(natural, min_sec), max_sec) / natural, *_limits(self.cfg)))
+        dur = natural * factor
         t = np.arange(int(sr * dur)) / sr
         f0 = 140 + 30 * np.sin(2 * np.pi * 0.7 * t)
         env = 0.5 * (1 + np.sin(2 * np.pi * 4.5 * t)) * np.minimum(1, np.minimum(t, dur - t) * 20)
         wav = 0.2 * env * np.sin(2 * np.pi * np.cumsum(f0) / sr)
         write_wav(out, wav.astype(np.float32)[:, None], sr)
+        return factor
 
     def close(self) -> None:
         pass
@@ -123,6 +143,5 @@ class MockTTS:
 
 def make_tts(cfg):
     if cfg.tts.backend == "mock":
-        return MockTTS()
-    t = cfg.tts
-    return IndexTTSClient(cfg.indextts_dir, t.lang, t.use_bf16, t.emo_alpha, t.num_beams)
+        return MockTTS(cfg.tts)
+    return IndexTTSClient(cfg.indextts_dir, cfg.tts)

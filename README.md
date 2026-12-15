@@ -79,6 +79,8 @@ To watch on a phone:
 
 The player page itself doesn't work offline. Browsers allow offline web apps only over HTTPS, and the server is plain HTTP on your network.
 
+To dub a video straight into a file from the command line:
+
 ```bash
 uv run yt-jp-redub process <url> -o video.mkv
 ```
@@ -98,7 +100,7 @@ URL ─► yt-dlp ─► Parakeet ASR ─► segment ─► translate (whole vid
 - Download: the video is downloaded as H.264 and AAC and never re-encoded. It's served as HLS: fMP4 video segments plus one AAC segment per dub chunk, for both the Japanese and English audio tracks.
 - Subtitles first: speech recognition and translation run over the whole video first, because asbplayer needs the complete file. The chunks you're about to watch are translated first. A short list of names from the transcript keeps their spelling the same across batches.
 - Separation: Demucs splits each chunk into vocals (the voice reference for TTS) and background (music and effects, kept in the mix).
-- Timing: the translator gets a character budget per sentence, so the Japanese fits the time the English took, and lines that miss it badly are sent back once to be reworded. Consecutive sentences from the same speaker (matched with a speaker-embedding model) are voiced as one utterance, so they flow instead of being stitched together. Each line starts where the original did, paced to fill the original speech: up to 1.25× faster or 1.2× slower. Speech that still runs long catches up through the following pause.
+- Timing: the translator gets a character budget per sentence, so the Japanese fits the time the English took, and lines that miss it badly are sent back once to be reworded. Consecutive sentences from the same speaker (matched with a speaker-embedding model) are voiced as one utterance, so they flow instead of being stitched together. Each line starts where the original did and is spoken at its natural pace when that ends between the original speech and half a second into the pause after it; otherwise it is sped up or slowed just enough, up to 1.25× faster or 1.2× slower. The pace is set once the voice model knows how long the take would run, so every line takes one take.
 - yt-dlp: the official binary lives in `bin/`. It updates itself at most once a day, and immediately whenever a download fails, since YouTube changes break old versions often.
 - State: job and chunk state live in SQLite (`data/db.sqlite`), so a restart resumes where it left off.
 

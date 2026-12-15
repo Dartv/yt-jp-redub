@@ -25,7 +25,6 @@ from ..config import Config
 from ..db import DB
 from ..models import LinesDoc, VideoPaths, Word, atomic_write_json, video_ref
 from ..pipeline import asr, download, export, ff, hls, segment, separate, subs
-from ..pipeline.pace import PaceModel
 from .dubbing import dub_video
 from .eta import DubClock
 from .scheduler import ChunkScheduler
@@ -142,7 +141,6 @@ class Worker:
         self.cfg, self.db = cfg, db
         self.models = Models(cfg)
         self.sched = ChunkScheduler(cfg.stream.lookahead_chunks)
-        self.pace = PaceModel()
         self.clock = DubClock()
         self.changed = asyncio.Condition()
         self.progress: dict[str, float] = {}  # fraction of the current stage

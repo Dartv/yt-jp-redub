@@ -30,7 +30,7 @@ async def dub_video(w: Worker, vid: str, doc: LinesDoc, translation: asyncio.Tas
     def dub(chunk: Chunk, speech: bool):
         # runs in a thread: the first model lookup may wait for the model to load
         models = (w.models.separator, w.models.tts) if speech else (None, None)
-        return dub_chunk(paths, doc, chunk, *models, w.cfg, w.pace)
+        return dub_chunk(paths, doc, chunk, *models, w.cfg)
 
     while True:
         done = {c for c in w.db.done_chunks(vid) if paths.seg("ja", c).exists()}
